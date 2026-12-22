@@ -183,7 +183,8 @@ module.exports = async function handler(req, res) {
 
     const track = await searchSpotifyTrack(guess.title, guess.artist, mkt);
     if (!track) {
-      return res.status(200).json({ error: `No Spotify match for "${guess.title}"${guess.artist ? ' by ' + guess.artist : ''}` });
+      return res.status(200).json({ error: `No Spotify match for "${guess.title}"${guess.artist ? ' by ' + guess.artist : ''}`,
+        guess: req.body && req.body.debug ? guess : undefined });
     }
 
     // is_playable comes back only when a market was supplied, which is the
@@ -203,6 +204,7 @@ module.exports = async function handler(req, res) {
       spotifyUrl: track.external_urls && track.external_urls.spotify,
       market: mkt,
       playable: track.is_playable !== false,
+      guess: req.body && req.body.debug ? guess : undefined,
     });
   } catch (err) {
     console.error('song resolve error:', err);
@@ -239,9 +241,19 @@ async function extractSongGuess(transcript, indian) {
       'Respond with ONLY a JSON object: {"title": string, "artist": string}. ' +
       'If an artist is not identifiable, use "" for artist. ' +
       'If no specific song is identifiable, respond with {"title": "", "artist": ""}.'
-    : 'You extract the song being discussed in a conversation transcript. ' +
+    : 'You identify the ONE song a person is naming. The input is usually not a ' +
+      'sentence: it is the few words a spectator jotted or half-remembered -- a ' +
+      'scrap of the lyrics or title plus, very often, the artist, in any order and ' +
+      'any case. For example "pink leave me alone im lonely" means the P!nk song ' +
+      '"Leave Me Alone (I\'m Lonely)", artist Pink; "alone heart" means "Alone" by ' +
+      'the band Heart. A bare word that is a well-known act (pink, heart, queen, ' +
+      'adele, eminem, sia) is the ARTIST, not part of the title. USE the artist to ' +
+      'choose the right song when a title is shared by many -- there are many ' +
+      'different songs called "Alone" and "Leave Me Alone", and the artist is how ' +
+      'you tell them apart. Give the real, commonly-searchable title and the ' +
+      "artist's ordinary spelling (Pink, not P!NK). " +
       'Respond with ONLY a JSON object: {"title": string, "artist": string}. ' +
-      'If an artist is not mentioned or you are not confident, use "" for artist. ' +
+      'Only leave artist "" when the words genuinely contain no artist. ' +
       'If no specific song is identifiable, respond with {"title": "", "artist": ""}.';
 
   const r = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -425,8 +437,26 @@ async function searchSpotifyTrack(title, artist, market) {
     if (best && bestScore >= 0.62) return best;
   }
 
-  // 4. Last try, unfiltered, for when the ARTIST was the misheard part.
-  if (loose[0] && similarity(normaliseTitle(loose[0].name), wanted) >= 0.62) return loose[0];
+  // 4. The artist is known but nothing matched yet: search the TITLE alone and
+  //    keep only recordings BY that artist. Handles a mistyped title word
+  //    without ever crossing to another act.
+  if (artist) {
+    const byTitle = await spotifySearch(title, 10, token, market).catch(() => []);
+    let best = null, bestScore = 0;
+    for (const t of byTitle) {
+      if (!artistMatches(t, artist)) continue;
+      const score = similarity(normaliseTitle(t.name), wanted);
+      if (score > bestScore) { best = t; bestScore = score; }
+    }
+    if (best) return best;
+  }
+
+  // 5. A title-only guess is allowed ONLY when no artist was given. With an
+  //    artist in hand, a title-only grab is exactly how "Leave Me Alone" by
+  //    Pink came back as Michael Jackson's far more popular song with the same
+  //    title. Better to return nothing and let the app say so than to play a
+  //    confidently wrong song.
+  if (!artist && loose[0] && similarity(normaliseTitle(loose[0].name), wanted) >= 0.62) return loose[0];
 
   return null;
 }
