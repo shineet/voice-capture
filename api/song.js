@@ -387,6 +387,45 @@ const artistMatches = (track, artist) => {
   });
 };
 
+// How far a track's raw name is from the plain studio recording. A spectator
+// says "Alone by Heart"; Spotify's first field match is just as often a
+// karaoke, tribute, live or sped-up cut with that exact title AND artist, so
+// the name reads right and the wrong audio plays. Higher = further from what
+// they meant. Checks the RAW name, since the markers live in the brackets and
+// suffixes normaliseTitle strips off.
+function versionPenalty(name) {
+  const s = String(name || '').toLowerCase();
+  const has = (re) => re.test(s);
+  let p = 0;
+  // Almost never the real song, even when title and artist line up.
+  if (has(/karaoke|tribute|originally performed|made famous|made popular by|in the style of|as made famous|backing track|instrumental|cover version|\bcovers?\b|8[\s-]?bit|lullaby|music box|soundalike|sound-?a-?like|rendition|meditation|\bremake\b/)) p += 60;
+  // The right recording in a form nobody asked for by default.
+  if (has(/\blive\b|\bremix\b|re-?recorded|re-?recording|\bmashup\b|sped[\s-]?up|speed[\s-]?up|\bslowed\b|\breverb\b|nightcore/)) p += 25;
+  // Same recording, lightly reissued -- fine to fall back to.
+  if (has(/remaster|radio edit|\bacoustic\b|\bdemo\b|single version|mono version|\breprise\b/)) p += 6;
+  return p;
+}
+
+// Pick the best Spotify track for what was said: the closest title by the
+// right artist, preferring the plain studio recording over karaoke/live/
+// sped-up cuts with the same name (the "right name, wrong audio" case). A
+// non-latin title normalises to empty, so there its similarity cannot speak
+// and the candidate clears the floor on artist alone, ranked by version and
+// reach. Returns null when nothing clears the floor.
+function pickBest(candidates, wanted, artist, floor = 0.6) {
+  let best = null, bestScore = -Infinity;
+  for (const t of candidates || []) {
+    if (!t || !t.uri) continue;
+    if (!artistMatches(t, artist)) continue;
+    const norm = normaliseTitle(t.name);
+    const sim = (!norm || !wanted) ? floor : similarity(norm, wanted);
+    if (sim < floor) continue;
+    const score = sim * 100 - versionPenalty(t.name) + (t.popularity || 0) * 0.1;
+    if (score > bestScore) { bestScore = score; best = t; }
+  }
+  return best;
+}
+
 /// Find the track, tolerating a misheard word.
 ///
 /// Whisper gets one syllable wrong and the whole effect dies: "Liberian Girl"
@@ -401,18 +440,21 @@ async function searchSpotifyTrack(title, artist, market) {
   const token = await getSpotifyToken();
   const wanted = normaliseTitle(title);
 
-  // 1. Exact, field-scoped. Precision first.
+  // 1. Exact, field-scoped. Precision first -- but take SEVERAL and choose the
+  //    plain studio recording, not whatever variant Spotify ranks top. A
+  //    karaoke, live or sped-up cut shares the exact title and artist, so a
+  //    blind exact[0] was the "right name, wrong audio" bug (2026-12-22).
   const strict = artist ? `track:${title} artist:${artist}` : title;
-  const exact = await spotifySearch(strict, 1, token, market);
-  if (exact[0]) return exact[0];
+  const exact = await spotifySearch(strict, 10, token, market);
+  const exactPick = pickBest(exact, wanted, artist, 0.72);
+  if (exactPick) return exactPick;
 
   // 2. Plain keywords. Spotify's own matcher is far more forgiving than a
   //    field query, and this is where most single-word mishearings recover.
-  //    The artist is still CHECKED, just not used as a filter -- a loose search
-  //    will happily hand back the right title by the wrong singer.
+  //    Pick the cleanest match by the right artist, not just the first.
   const loose = await spotifySearch([title, artist].filter(Boolean).join(' '), 10, token, market);
-  const byArtist = loose.filter((t) => artistMatches(t, artist));
-  if (byArtist[0]) return byArtist[0];
+  const loosePick = pickBest(loose, wanted, artist, 0.6);
+  if (loosePick) return loosePick;
 
   // 3. Everything by that artist, then the closest title. This is the one that
   //    turns "Librarian Girl" into "Liberian Girl": same artist, one letter
@@ -424,17 +466,11 @@ async function searchSpotifyTrack(title, artist, market) {
     // instead of a song (2026-10-15). A page that fails is skipped.
     const pages = await Promise.all([0, 10, 20, 30, 40].map((off) =>
       spotifySearch(`artist:${artist}`, 10, token, market, off).catch(() => [])));
-    const catalogue = pages.flat();
-    let best = null, bestScore = 0;
-    for (const t of catalogue) {
-      if (!artistMatches(t, artist)) continue;
-      const score = similarity(normaliseTitle(t.name), wanted);
-      if (score > bestScore) { best = t; bestScore = score; }
-    }
     // 0.62 keeps "librarian girl" -> "liberian girl" (0.86) and rejects a
     // different song by the same artist, which would be worse than failing:
     // a wrong track plays confidently and nobody knows why.
-    if (best && bestScore >= 0.62) return best;
+    const pick = pickBest(pages.flat(), wanted, artist, 0.62);
+    if (pick) return pick;
   }
 
   // 4. The artist is known but nothing matched yet: search the TITLE alone and
@@ -442,20 +478,17 @@ async function searchSpotifyTrack(title, artist, market) {
   //    without ever crossing to another act.
   if (artist) {
     const byTitle = await spotifySearch(title, 10, token, market).catch(() => []);
-    let best = null, bestScore = 0;
-    for (const t of byTitle) {
-      if (!artistMatches(t, artist)) continue;
-      const score = similarity(normaliseTitle(t.name), wanted);
-      if (score > bestScore) { best = t; bestScore = score; }
-    }
-    if (best) return best;
+    const pick = pickBest(byTitle, wanted, artist, 0.55);
+    if (pick) return pick;
   }
 
-  // 5. A title-only guess is allowed ONLY when no artist was given. With an
-  //    artist in hand, a title-only grab is exactly how "Leave Me Alone" by
-  //    Pink came back as Michael Jackson's far more popular song with the same
-  //    title. Better to return nothing and let the app say so than to play a
-  //    confidently wrong song.
+  // 5. No regression: if the title floor rejected everything but the field
+  //    search did return a confident, artist-scoped match, fall back to it --
+  //    the strict query was already constrained to the artist. A title-only
+  //    grab is allowed ONLY when no artist was given, since with an artist in
+  //    hand that is exactly how "Leave Me Alone" by Pink came back as Michael
+  //    Jackson's far more popular song with the same title.
+  if (exact[0]) return exact[0];
   if (!artist && loose[0] && similarity(normaliseTitle(loose[0].name), wanted) >= 0.62) return loose[0];
 
   return null;
