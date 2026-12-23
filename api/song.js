@@ -156,6 +156,52 @@ module.exports = async function handler(req, res) {
         return res.status(200).json({ error: String(e && e.message ? e.message : e) });
       }
     }
+
+    // ── Slow Reveal: a downloadable clip for an EXACT track ────────────────
+    // POST { preview: true, uri?: "spotify:track:..", title, artist, market }
+    //   -> { title, artist, spotifyUri, durationMs, preview, source, artwork }
+    //
+    // The plain Spotify routine plays the right recording because it uses the
+    // resolved spotify:track: id. Slow Reveal needs the SAME recording as a
+    // file it can slow down, so it asks here with that id: Spotify's own 30s
+    // preview when it still has one, else an iTunes clip pinned by DURATION --
+    // a karaoke, cover or same-name different song has a different length, so
+    // the length tells the real recording from a text-search near-miss (the
+    // "right name, wrong audio" Slow Reveal bug, 2026-12-22). null preview with
+    // no duration match lets the app fall back to its own text finder.
+    if (b && b.preview === true) {
+      if (!process.env.SPOTIFY_CLIENT_ID || !process.env.SPOTIFY_CLIENT_SECRET) {
+        return res.status(500).json({ error: 'SPOTIFY creds not configured' });
+      }
+      const pmkt = (typeof b.market === 'string' && /^[A-Za-z]{2}$/.test(b.market)) ? b.market.toUpperCase() : 'US';
+      const pid = spotifyIdFrom(b.uri || b.id);
+      const ptitle = typeof b.title === 'string' ? b.title.trim() : '';
+      const partist = typeof b.artist === 'string' ? b.artist.trim() : '';
+      if (!pid && !ptitle) return res.status(400).json({ error: 'Missing track' });
+      try {
+        const token = await getSpotifyToken();
+        const track = pid ? await spotifyTrackById(pid, pmkt, token)
+                          : await searchSpotifyTrack(ptitle, partist, pmkt);
+        if (!track || !track.uri) return res.status(200).json({ error: `No match for "${ptitle || pid}"` });
+        const art = (track.album && track.album.images && track.album.images[0] && track.album.images[0].url) || null;
+        let preview = track.preview_url || null;
+        let source = preview ? 'spotify' : null;
+        let artwork = art;
+        if (!preview) {
+          const it = await itunesPreviewByDuration(track);
+          if (it) { preview = it.url; source = 'itunes'; artwork = it.artwork || art; }
+        }
+        return res.status(200).json({
+          title: track.name,
+          artist: (track.artists || []).map((a) => a.name).join(', '),
+          spotifyUri: track.uri,
+          durationMs: track.duration_ms,
+          preview, source, artwork,
+        });
+      } catch (e) {
+        return res.status(500).json({ error: String(e && e.message ? e.message : e) });
+      }
+    }
   }
 
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -492,6 +538,66 @@ async function searchSpotifyTrack(title, artist, market) {
   if (!artist && loose[0] && similarity(normaliseTitle(loose[0].name), wanted) >= 0.62) return loose[0];
 
   return null;
+}
+
+// "spotify:track:ID" or an open.spotify.com/track/ID URL -> the bare id.
+function spotifyIdFrom(s) {
+  if (!s || typeof s !== 'string') return null;
+  const m = s.match(/track[:/]([A-Za-z0-9]+)/);
+  if (m) return m[1];
+  return /^[A-Za-z0-9]{22}$/.test(s.trim()) ? s.trim() : null;
+}
+
+// The exact track by its id, so the clip is for the same recording the plain
+// routine plays. A market relinks to the id that is playable where the
+// listener actually is (the same reason spotifySearch always sends one).
+async function spotifyTrackById(id, market, token) {
+  const url = `https://api.spotify.com/v1/tracks/${encodeURIComponent(id)}`
+    + (market ? `?market=${encodeURIComponent(market)}` : '');
+  const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!r.ok) return null;
+  return await r.json().catch(() => null);
+}
+
+// An iTunes 30s preview for THIS Spotify recording, for when Spotify's own
+// preview_url is null (it nulled most of them in 2024). Search by title +
+// primary artist, keep only same-artist, close-title results, then take the
+// one whose length is within 4s of the Spotify track. Length is what
+// separates the real recording from a karaoke/cover/other song of the same
+// name. null when nothing qualifies -- the app then uses its own finder.
+async function itunesPreviewByDuration(track) {
+  const title = track.name || '';
+  const artist = (track.artists && track.artists[0] && track.artists[0].name) || '';
+  const term = [title, artist].filter(Boolean).join(' ');
+  if (!term.trim()) return null;
+  try {
+    const url = 'https://itunes.apple.com/search?media=music&entity=song&limit=25&term='
+      + encodeURIComponent(term);
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    const data = await r.json();
+    const results = (data.results || []).filter((x) => x.previewUrl && x.trackTimeMillis);
+    const wantMs = track.duration_ms || 0;
+    const wantT = normaliseTitle(title);
+    const al = artist.toLowerCase();
+    let best = null, bestDelta = Infinity;
+    for (const x of results) {
+      const xa = String(x.artistName || '').toLowerCase();
+      if (al && !(xa.includes(al) || al.includes(xa))) continue;
+      // A tribute act's name ("Hello Adele Tribute") passes the loose artist
+      // check and can sit a second off the real length, so bar the non-studio
+      // cuts outright: karaoke/tribute/cover by name OR artist, and live/remix
+      // too -- the slow reveal wants the plain recording.
+      if (versionPenalty(x.trackName) >= 25 || versionPenalty(x.artistName) >= 60) continue;
+      if (similarity(normaliseTitle(x.trackName), wantT) < 0.6) continue;
+      const delta = Math.abs((x.trackTimeMillis || 0) - wantMs);
+      if (wantMs && delta > 4000) continue;   // more than 4s off = a different cut
+      if (delta < bestDelta) { bestDelta = delta; best = x; }
+    }
+    if (!best) return null;
+    const artwork = String(best.artworkUrl100 || '').replace('100x100', '600x600') || null;
+    return { url: best.previewUrl, artwork };
+  } catch (e) { return null; }
 }
 
 // One name in, the work they are best known for out.
